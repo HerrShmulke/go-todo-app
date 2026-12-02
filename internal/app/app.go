@@ -16,6 +16,7 @@ import (
 	"todo-app/internal/auth/token"
 	"todo-app/internal/config"
 	httpserver "todo-app/internal/http"
+	"todo-app/internal/ratelimit"
 	"todo-app/internal/redis"
 	"todo-app/internal/storage/cached"
 	"todo-app/internal/storage/postgres"
@@ -55,9 +56,15 @@ func New(cfg config.Config) (*App, error) {
 	// Redis client
 	redisClient, err := redis.NewClient(cfg.RedisAddr)
 	if err != nil {
-		log.Printf("Redis connection error: %v", err)
-	} else {
-		application.redisClient = redisClient
+		pool.Close()
+		return nil, fmt.Errorf("create redis client: %w", err)
+	}
+
+	application.redisClient = redisClient
+
+	rateLimiter, err := ratelimit.New(redisClient)
+	if err != nil {
+		return nil, fmt.Errorf("create rate limiter: %w", err)
 	}
 
 	// Todo cache
@@ -92,7 +99,7 @@ func New(cfg config.Config) (*App, error) {
 
 	// Handler
 	todoHandler := todo.NewHandler(todoService)
-	authHandler := auth.NewHandler(authService)
+	authHandler := auth.NewHandler(authService, rateLimiter)
 
 	// Router
 	router := gin.Default()
@@ -100,7 +107,13 @@ func New(cfg config.Config) (*App, error) {
 	api := router.Group("/api")
 	v1 := api.Group("/v1")
 
-	httpserver.NewRouter(v1, tokens, todoHandler, authHandler)
+	httpserver.NewRouter(
+		v1,
+		tokens,
+		todoHandler,
+		authHandler,
+		rateLimiter,
+	)
 
 	// HTTP server
 	application.server = httpserver.NewServer(router, cfg.HTTPPort)

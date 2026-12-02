@@ -4,6 +4,9 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"strings"
+	"time"
+	"todo-app/internal/ratelimit"
 
 	"github.com/gin-gonic/gin"
 )
@@ -12,11 +15,13 @@ const refreshCookiePath = "/api/v1/auth"
 
 type Handler struct {
 	service *Service
+	limiter *ratelimit.Limiter
 }
 
-func NewHandler(service *Service) *Handler {
+func NewHandler(service *Service, limiter *ratelimit.Limiter) *Handler {
 	return &Handler{
 		service: service,
+		limiter: limiter,
 	}
 }
 
@@ -46,6 +51,30 @@ func (h *Handler) Login(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{
 			"error": "invalid request body",
 		})
+		return
+	}
+
+	identity := c.ClientIP() + ":" + strings.ToLower(strings.TrimSpace(req.Email))
+
+	allowed, retryAfter, err := h.limiter.Allow(
+		c.Request.Context(),
+		"login:identity",
+		identity,
+		5,
+		15*time.Minute,
+	)
+
+	if err != nil {
+		slog.Error("login rate limit check failed", "error", err)
+
+		c.JSON(http.StatusServiceUnavailable, gin.H{
+			"error": "service temporarily unavailable",
+		})
+		return
+	}
+
+	if !allowed {
+		ratelimit.WriteRateLimitResponse(c, retryAfter)
 		return
 	}
 
@@ -122,6 +151,11 @@ func (h *Handler) handleError(c *gin.Context, err error) {
 
 	case errors.Is(err, ErrUserAlreadyExists):
 		c.JSON(http.StatusConflict, gin.H{
+			"error": err.Error(),
+		})
+
+	case errors.Is(err, ErrInvalidCredentials):
+		c.JSON(http.StatusUnauthorized, gin.H{
 			"error": err.Error(),
 		})
 
